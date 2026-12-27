@@ -1,50 +1,132 @@
-<html>
+<!doctype html>
+<html lang="en">
 <head>
-<title>
-UI
-</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>winky: a web app whose screen can't be captured</title>
+<meta name="description" content="A proof of concept for a web app delivered as DRM-protected video. Try a math quiz, then try to screenshot or record it: the capture comes out black.">
+<meta name="theme-color" content="#4f46e5">
+<meta name="robots" content="index, follow">
+<link rel="canonical" href="https://theabbie.github.io/winky/">
+<link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/logo-32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="assets/logo-180.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="winky">
+<meta property="og:title" content="winky: a web app whose screen can't be captured">
+<meta property="og:description" content="A proof of concept for a web app delivered as DRM-protected video. Try a math quiz, then try to screenshot or record it: the capture comes out black.">
+<meta property="og:url" content="https://theabbie.github.io/winky/">
+<meta property="og:image" content="https://theabbie.github.io/winky/assets/hero.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1440">
+<meta property="og:image:height" content="810">
+<meta property="og:image:alt" content="A math quiz app running in the browser as DRM-protected video">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="winky: a web app whose screen can't be captured">
+<meta name="twitter:description" content="A proof of concept for a web app delivered as DRM-protected video. Try to screenshot or record it: the capture comes out black.">
+<meta name="twitter:image" content="https://theabbie.github.io/winky/assets/hero.png">
+<meta name="twitter:image:alt" content="A math quiz app running in the browser as DRM-protected video">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"winky","url":"https://theabbie.github.io/winky/","description":"A proof of concept for a web app delivered as DRM-protected video, so its screen can't be captured.","applicationCategory":"EducationalApplication","operatingSystem":"Any (Chrome with Widevine)","image":"https://theabbie.github.io/winky/assets/hero.png","codeRepository":"https://github.com/theabbie/winky"}</script>
 <style>
-body {
-  margin: 0px;
-}
-canvas {
-  height: 100%;
-  width: 100%;
-}
+  html,body{margin:0;height:100%;overflow:hidden;background:#eef0f4;font:16px system-ui,sans-serif}
+  html,body{-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;touch-action:manipulation}
+  #stage{position:fixed;inset:0}
+  #msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:24px;text-align:center;background:#eef0f4;color:#111827;font-size:18px;z-index:3}
+  #dbg{position:fixed;left:8px;bottom:8px;z-index:4;font:12px ui-monospace,monospace;color:#166534;background:#fffc;padding:3px 7px;border-radius:5px;display:none}
+  #tap{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#000a;color:#fff;cursor:pointer;z-index:2}
 </style>
 </head>
 <body>
-<canvas></canvas>
-</body>
-<script>
-var canvas = document.querySelector("canvas");
-canvas.width = canvas.clientWidth;
-canvas.height = canvas.clientHeight;
-canvas.addEventListener("click", e => {
-    var rect = this.canvas.getBoundingClientRect();
-    var x = e.clientX - rect.left;
-    var y = e.clientY - rect.top;
-    x = Math.floor(canvas.width*x/canvas.clientWidth);
-    y = Math.floor(canvas.height*y/canvas.clientHeight);
-    console.clear();
-    console.log(x,y);
-    console.log(screen.screen[x][y]);
-    screen.click(x,y);
-});
-var screen = new Screen(canvas.width,canvas.height);
-var button = new Element(100,100,300,300,"btn1",screen);
-button.style(function(i,j) {
-  if (Math.min(i-button.x,button.x+button.w-i)<10 || Math.min(j-button.y,button.h+button.y-j)<10) return [0,0,255];
-  if (Math.min(i-button.x,button.x+button.w-i)<30 || Math.min(j-button.y,button.h+button.y-j)<30) return [255,0,0];
-  return [0,0,0];
-});
-button.onclick(function() {alert(1);})
-screen.render();
-console.log(screen.screen);
+<div id="stage"></div>
+<div id="msg"></div>
+<div id="dbg"></div>
+<div id="tap" style="position:fixed">Click to start</div>
+<script src="https://cdn.jsdelivr.net/npm/shaka-player@5.4.0/dist/shaka-player.compiled.js"></script>
+<script type="module">
+import { createPlayer } from './winky.js';
+import { createClayCanvas } from './clay-canvas.js';
+import { WIDEVINE_TEST } from './test-credentials.js';
 
-window.onerror = function (errorMsg, url, lineNumber) {
-  alert('Error: ' + errorMsg + ' Script: ' + url + ' Line: ' + lineNumber);
+// The UI is a Clay layout compiled to wasm (quiz/quiz.c). winky only streams its frames
+// and sends clicks / pointer moves / keys back; it knows nothing about Clay.
+const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+const stage = document.getElementById('stage');
+const tap = document.getElementById('tap');
+const draw = await createClayCanvas({
+  wasmUrl: './quiz/quiz.wasm', width: innerWidth, height: innerHeight,
+  links: { 1: 'https://github.com/theabbie/winky' },
+  // a pointer cursor only makes sense with a mouse; on touch it would just make the whole stream look tappable
+  onCursor: matchMedia('(hover: hover) and (pointer: fine)').matches ? (c) => { stage.style.cursor = c; } : undefined,
+});
+
+const q = new URLSearchParams(location.search);
+// ?robustness=HW_SECURE_ALL requires hardware DRM; a comma list sets a preference order. Default: hardware, else software.
+const robustness = q.get('robustness')?.split(',');
+const msg = document.getElementById('msg');
+const hasWidevine = () => navigator.requestMediaKeySystemAccess?.('com.widevine.alpha',
+  [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] }]).then(() => true, () => false) ?? false;
+const showError = async (e) => {
+  let text = 'Protected playback failed. Check that your browser supports Widevine DRM.';
+  if (e?.code === 6001) {
+    // "key system unavailable": either the device lacks the requested level, or the browser has no Widevine at all
+    text = await hasWidevine()
+      ? "This device can't play protected video at the required security level."
+      : "This browser doesn't support Widevine DRM (Safari only supports Apple's FairPlay). Please open this page in Chrome.";
+  } else if (e?.code === 'ENCODER') {
+    text = "This browser can't encode the video stream (H.264 via WebCodecs is required).";
+  }
+  msg.textContent = text;
+  msg.style.display = 'flex';
+};
+
+let player, restarting = false, lastRestart = 0;
+// Stream quality as a fraction of the page size. Lowered when the device's encoder can't keep up (and kept across
+// restarts such as window resizes); a reload starts again from full quality.
+let quality = 1;
+// Recover from a stalled/starved stream (e.g. tab hidden or loaded in the background) by rebuilding it.
+// Quiz state lives in the wasm module, so it survives. Rate-limited so a persistent problem can't spin.
+async function restart(why, hint) {
+  if (restarting) return;
+  if (hint?.scale < 1) { quality = Math.max(0.35, quality * hint.scale); }
+  restarting = true;
+  await new Promise((r) => setTimeout(r, Math.max(0, 2000 - (performance.now() - lastRestart))));
+  lastRestart = performance.now();
+  try { await player.destroy(); await mount(); } finally { restarting = false; }
 }
+async function mount() {
+  msg.style.display = 'none';
+  // Stream resolution follows the page; the UI is zoomed up a little on tall screens.
+  // zoom up on big screens, but never so far that a portrait/narrow page gets too little logical width
+  const zoom = Math.min(1.6, Math.max(1, Math.min(innerHeight / 760, innerWidth / 700)));
+  const px = Math.min(devicePixelRatio || 1, 1.5) * quality; // encoded pixels per CSS pixel
+  const width = even(innerWidth * px), height = even(innerHeight * px);
+  draw.resize(width / (px * zoom), height / (px * zoom));
+  const drm = robustness ? { ...WIDEVINE_TEST, robustness } : WIDEVINE_TEST;
+  try {
+    player = createPlayer(stage, { draw, drm, width, height, onerror: showError, onstall: restart, onstatus: (m) => console.log('[winky]', m) });
+  } catch (err) {
+    console.error(err);
+    return showError({ code: 'ENCODER' });
+  }
+  window.player = player;
+  // Starts on load; only asks for a click if the browser refuses to autoplay.
+  tap.style.display = 'none';
+  player.play().then(() => {
+    if (q.has('debug')) { const d = document.getElementById('dbg'); player.robustness().then((r) => { d.textContent = 'DRM robustness: ' + r; }); d.style.display = 'block'; }
+  }).catch((e) => {
+    if (e?.name !== 'NotAllowedError') return; // DRM/load failures are reported through onerror
+    tap.style.display = 'flex';
+    tap.onclick = () => { tap.style.display = 'none'; player.play(); };
+  });
+}
+await mount();
+
+// A resize restarts the stream at the new size (quiz state lives in the wasm module and survives).
+let timer;
+addEventListener('resize', () => {
+  clearTimeout(timer);
+  timer = setTimeout(async () => { await player.destroy(); await mount(); }, 400);
+});
 </script>
-<script src="ui.js"></script>
+</body>
 </html>
